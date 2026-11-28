@@ -23,9 +23,9 @@ def read_audio_file(input_file):
         audiofile = AudioSegment.from_file(input_file)
         data = np.array([])
         if audiofile.sample_width == 2:
-            data = np.fromstring(audiofile._data, np.int16)
+            data = np.frombuffer(audiofile.raw_data, dtype=np.int16)
         elif audiofile.sample_width == 4:
-            data = np.fromstring(audiofile._data, np.int32)
+            data = np.frombuffer(audiofile.raw_data, dtype=np.int32)
 
         if data.size > 0:
             sampling_rate = audiofile.frame_rate
@@ -90,6 +90,16 @@ def silence_removal(signal, sampling_rate, st_win, st_step, smooth_window=0.5,
                 are (0.1 - 0.9) seconds and (1.4, 3.0) seconds
     """
 
+    if sampling_rate <= 0 or signal.size == 0:
+        raise ValueError("The audio file contains no readable samples.")
+
+    duration = len(signal) / float(sampling_rate)
+    if duration <= 0.2:
+        return []
+    # The feature classifier needs enough frames to estimate both classes.
+    if len(signal) < int(sampling_rate * 0.5):
+        return [[0.0, duration]]
+
     if weight >= 1:
         weight = 0.99
     if weight <= 0:
@@ -107,6 +117,8 @@ def silence_removal(signal, sampling_rate, st_win, st_step, smooth_window=0.5,
     en = np.sort(st_energy)
     # number of 10% of the total short-term windows
     st_windows_fraction = int(len(en) / 10)
+    if st_windows_fraction < 1:
+        return [[0.0, duration]]
 
     # compute "lower" 10% energy threshold
     low_threshold = np.mean(en[0:st_windows_fraction]) + 1e-15
@@ -119,6 +131,8 @@ def silence_removal(signal, sampling_rate, st_win, st_step, smooth_window=0.5,
 
     # get all features that correspond to high energy
     high_energy = st_feats[:, np.where(st_energy >= high_threshold)[0]]
+    if low_energy.shape[1] == 0 or high_energy.shape[1] == 0:
+        return [[0.0, duration]]
 
     # form the binary classification task and ...
     features = [low_energy.T, high_energy.T]
@@ -137,8 +151,12 @@ def silence_removal(signal, sampling_rate, st_win, st_step, smooth_window=0.5,
         prob_on_set.append(svm.predict_proba(cur_fv.reshape(1, -1))[0][1])
     prob_on_set = np.array(prob_on_set)
 
-    # smooth probability:
-    prob_on_set = smooth_moving_avg(prob_on_set, smooth_window / st_step)
+    # Smooth only when enough frames exist for the requested window.
+    smooth_frames = min(int(smooth_window / st_step), len(prob_on_set))
+    if smooth_frames % 2 == 0:
+        smooth_frames -= 1
+    if smooth_frames >= 3:
+        prob_on_set = smooth_moving_avg(prob_on_set, smooth_frames)
 
     # Step 4A: detect onset frame indices:
     prog_on_set_sort = np.sort(prob_on_set)
