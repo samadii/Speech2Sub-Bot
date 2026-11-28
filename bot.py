@@ -1,129 +1,192 @@
-import os, re, time
+"""Telegram bot entry point for speech-to-subtitle conversion."""
+
+import asyncio
+import logging
+import os
+import re
 import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
 import speech_recognition as sr
 from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from tqdm import tqdm
-from segmentAudio import silenceRemoval
-from writeToFile import write_to_file
-from display_progress import progress_for_pyrogram
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-rec = sr.Recognizer()
+from display_progress import progress_for_pyrogram
+from segmentAudio import silenceRemoval
+from subtitles.srt import write_cue
+
+logging.basicConfig(
+    level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 API_ID = os.environ.get("API_ID")
 API_HASH = os.environ.get("API_HASH")
-lang = os.environ.get("LANG_CODE")
+LANG_CODE = os.environ.get("LANG_CODE", "en-US")
 
-Bot = Client(
-    "Bot",
-    bot_token = BOT_TOKEN,
-    api_id = API_ID,
-    api_hash = API_HASH
-)
+missing = [
+    name for name, value in {
+        "BOT_TOKEN": BOT_TOKEN,
+        "API_ID": API_ID,
+        "API_HASH": API_HASH,
+    }.items() if not value
+]
+if missing:
+    raise RuntimeError("Missing required environment variables: " + ", ".join(missing))
+
+try:
+    API_ID = int(API_ID)
+except ValueError as exc:
+    raise RuntimeError("API_ID must be an integer.") from exc
+
+Bot = Client("Bot", bot_token=BOT_TOKEN, api_id=API_ID, api_hash=API_HASH)
 
 START_TXT = """
 Hi {}
-I am Speech2Sub Bot.
+I am Voice2srt Bot.
 
-> `I can generate subtitles based on the speeches in medias.`
+I can generate subtitles from speech in audio and video files.
 
-Send a video/audio/voice to get started.
+Send a video, audio file, or voice message to get started.
 """
 
 START_BTN = InlineKeyboardMarkup(
-        [[
-        InlineKeyboardButton('Source Code', url='https://github.com/samadii/Speech2Sub-Bot'),
-        ]]
-    )
+    [[InlineKeyboardButton("Source Code", url="https://github.com/Soebb/Voice2srt-Bot")]]
+)
+
+SEGMENT_PATTERN = re.compile(r"_(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\.wav$", re.IGNORECASE)
 
 
 @Bot.on_message(filters.command(["start"]))
 async def start(bot, update):
-    text = START_TXT.format(update.from_user.mention)
-    reply_markup = START_BTN
     await update.reply_text(
-        text=text,
+        text=START_TXT.format(update.from_user.mention),
         disable_web_page_preview=True,
-        reply_markup=reply_markup
+        reply_markup=START_BTN,
     )
 
 
-# Line count for SRT file
-line_count = 0
-
-def sort_alphanumeric(data):
-    """Sort function to sort os.listdir() alphanumerically
-    Helps to process audio files sequentially after splitting 
-    Args:
-        data : file name
-    """
-    
-    convert = lambda text: int(text) if text.isdigit() else text.lower()
-    alphanum_key = lambda key: [convert(c) for c in re.split('([0-9]+)', key)] 
-    
-    return sorted(data, key = alphanum_key)
+def _segment_times(path: Path):
+    match = SEGMENT_PATTERN.search(path.name)
+    if not match:
+        raise ValueError(f"Cannot read segment timestamps from {path.name}")
+    return float(match.group(1)), float(match.group(2))
 
 
-def ds_process_audio(audio_file, file_handle):  
-    # Perform inference on audio segment
-    global line_count
-    try:
-        with sr.AudioFile(audio_file) as source:
-            audio_data = rec.record(source)
-            text = rec.recognize_google(audio_data,language=lang)
-            infered_text = text
-    except:
-        infered_text = ""
-        pass
-    
-    # File name contains start and end times in seconds. Extract that
-    limits = audio_file.split("/")[-1][:-4].split("_")[-1].split("-")
-    
-    if len(infered_text) != 0:
-        line_count += 1
-        write_to_file(file_handle, infered_text, line_count, limits)
+def _transcribe_segments(audio_path: Path, output_path: Path) -> int:
+    """Blocking audio work, executed in a worker thread per incoming request."""
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("FFmpeg is not installed or is not available in PATH.")
+
+    converted_path = audio_path.with_name("converted.wav")
+    command = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(audio_path), "-vn", "-ac", "1", "-ar", "16000",
+        str(converted_path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0 or not converted_path.is_file():
+        details = (result.stderr or "Unknown FFmpeg error").strip()
+        raise RuntimeError("Could not extract audio: " + details[-1200:])
+
+    logger.info("Splitting audio into speech segments: %s", converted_path)
+    silenceRemoval(str(converted_path))
+
+    segments = []
+    for path in converted_path.parent.glob("converted_*.wav"):
+        start, end = _segment_times(path)
+        segments.append((start, end, path))
+    segments.sort(key=lambda item: (item[0], item[1]))
+
+    if not segments:
+        raise RuntimeError("No speech segments were detected in this file.")
+
+    recognizer = sr.Recognizer()
+    written = 0
+    with output_path.open("w", encoding="utf-8", newline="\n") as output:
+        for start, end, segment_path in segments:
+            try:
+                with sr.AudioFile(str(segment_path)) as source:
+                    audio_data = recognizer.record(source)
+                transcript = recognizer.recognize_google(audio_data, language=LANG_CODE)
+            except sr.UnknownValueError:
+                logger.info("Speech was not understood in segment %s", segment_path.name)
+                continue
+            except sr.RequestError as exc:
+                raise RuntimeError(
+                    "The speech recognition service could not be reached: " + str(exc)
+                ) from exc
+            except (OSError, sr.AudioFileError) as exc:
+                logger.warning("Skipping unreadable segment %s: %s", segment_path, exc)
+                continue
+
+            if transcript.strip():
+                written += 1
+                write_cue(output, transcript, written, start, end)
+
+    if written == 0:
+        raise RuntimeError("No speech could be transcribed from this file.")
+    return written
 
 
-@Bot.on_message(filters.private & (filters.video | filters.document | filters.audio | filters.voice) & ~filters.edited, group=-1)
-async def speech2srt(bot, m):
-    global line_count
-    if m.document and not m.document.mime_type.startswith("video/"):
-        return
-    media = m.audio or m.video or m.document or m.voice
-    msg = await m.reply("`Downloading..`")
-    audio_directory = "temp/"
-    if not os.path.isdir(audio_directory):
-        os.makedirs(audio_directory)
-    c_time = time.time()
-    file_dl_path = await bot.download_media(message=m, progress=progress_for_pyrogram, progress_args=("Downloading..", msg, c_time))
-    await msg.edit_text("`Now Processing...`")
-    audio_file_name = "temp/file.wav"
-    os.system(f'ffmpeg -i "{file_dl_path}" -vn -y {audio_file_name}')
+@Bot.on_message(
+    filters.private
+    & (filters.video | filters.document | filters.audio | filters.voice)
+    & ~filters.edited,
+    group=-1,
+)
+async def speech2srt(bot, message):
+    # Non-video documents are ignored, as in the original bot.
+    if message.document:
+        mime_type = message.document.mime_type or ""
+        if not mime_type.startswith("video/"):
+            return
 
-    print("Splitting on silent parts in audio file")
-    silenceRemoval(audio_file_name)
-    
-    # Output SRT file
-    srt_file_name = os.path.basename(file_dl_path).rsplit(".", 1)[0] + '.srt'
-    file_handle = open(srt_file_name, "w")
-    
-    for file in tqdm(sort_alphanumeric(os.listdir(audio_directory))):
-        audio_segment_path = os.path.join(audio_directory, file)
-        if audio_segment_path.split("/")[-1] != audio_file_name.split("/")[-1]:
-            ds_process_audio(audio_segment_path, file_handle)
-            
-    print("\nSRT file saved to", srt_file_name)
-    file_handle.close()
+    status = await message.reply_text("Downloading...")
+    started_at = time.time()
 
-    await m.reply_document(srt_file_name)
-    await msg.delete()
-    os.remove(file_dl_path)
-    os.remove(srt_file_name)
-    shutil.rmtree('temp/')
-    line_count = 0
+    # Each request gets its own directory; simultaneous users cannot overwrite files.
+    with tempfile.TemporaryDirectory(prefix="voice2srt_") as work_dir:
+        work_path = Path(work_dir)
+        media = message.audio or message.video or message.document or message.voice
+        original_name = getattr(media, "file_name", None) or "input_media"
+        safe_name = Path(original_name).name
+        input_path = work_path / safe_name
+        output_path = work_path / (Path(safe_name).stem + ".srt")
+
+        try:
+            downloaded = await bot.download_media(
+                message=message,
+                file_name=str(input_path),
+                progress=progress_for_pyrogram,
+                progress_args=("Downloading...", status, started_at),
+            )
+            if not downloaded:
+                raise RuntimeError("Telegram did not provide a downloaded file.")
+            input_path = Path(downloaded)
+
+            await status.edit_text("Processing audio...")
+            await asyncio.to_thread(_transcribe_segments, input_path, output_path)
+
+            await status.edit_text("Uploading subtitles...")
+            await message.reply_document(
+                document=str(output_path),
+                file_name=output_path.name,
+                caption="Subtitles generated successfully.",
+            )
+            await status.delete()
+        except Exception as exc:
+            logger.exception("Subtitle job failed for chat %s", message.chat.id)
+            user_error = str(exc).strip() or "An unexpected error occurred."
+            try:
+                await status.edit_text("Processing failed:\n" + user_error[:3500])
+            except Exception:
+                logger.warning("Could not update status message after failure.")
 
 
-  
-    
 Bot.run()
