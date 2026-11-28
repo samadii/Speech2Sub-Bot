@@ -1,8 +1,8 @@
-pyrogram
-tgcrypto
-numpy
-pydub
-scikit-learn
-scipy
-tqdm
-SpeechRecognition
+Pyrogram==2.0.106
+TgCrypto==1.2.5
+numpy==1.26.4
+pydub==0.25.1
+scikit-learn==1.5.2
+scipy==1.13.1
+tqdm==4.66.5
+SpeechRecognition==3.10.4
