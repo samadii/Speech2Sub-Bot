@@ -6,3 +6,4 @@ scikit-learn==1.5.2
 scipy==1.13.1
 tqdm==4.66.5
 SpeechRecognition==3.10.4
+static-ffmpeg
