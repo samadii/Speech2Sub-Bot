@@ -1,9 +1,31 @@
-# Subtitle Generator Bot
-A Telegram bot to generate subtitles based on the speeches in medias.
+# speech2sub Bot
 
-## Deploy to Heroku
+A Telegram bot that generates an SRT subtitle file from audio, voice messages, and videos.
 
-[![Deploy](https://www.herokucdn.com/deploy/button.svg)](https://heroku.com/deploy?template=https://github.com/samadii/Speech2Sub-Bot/tree/SpeechRecognition-based)
+## Current transcription engine
 
+The current stable implementation uses the Google Speech Recognition web service through the `SpeechRecognition` package. It therefore requires an internet connection and is not an offline transcription engine.
 
-Also there is a [vosk-api-based](https://github.com/samadii/Speech2Sub-Bot/tree/vosk-api-based) branch that you can use instead.
+## Requirements
+
+- Python 3.11
+- Telegram bot token, API ID, and API hash
+
+## Environment variables
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `BOT_TOKEN` | Yes | Telegram bot token from BotFather |
+| `API_ID` | Yes | Telegram API ID |
+| `API_HASH` | Yes | Telegram API hash |
+| `LANG_CODE` | No | Google recognition language code; defaults to `en-US` |
+| `LOG_LEVEL` | No | Python logging level; defaults to `INFO` |
+
+## Run locally
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python bot.py
+```
