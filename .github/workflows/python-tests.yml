@@ -1,12 +1,9 @@
 name: Python tests
 
 on:
+  workflow_dispatch:
   push:
-    branches:
-      - v2-development
-  pull_request:
-    branches:
-      - v2-development
+    branches: [main]
 
 jobs:
   test:
