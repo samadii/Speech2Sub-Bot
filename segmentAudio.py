@@ -94,7 +94,7 @@ def silence_removal(signal, sampling_rate, st_win, st_step, smooth_window=0.5,
         raise ValueError("The audio file contains no readable samples.")
 
     duration = len(signal) / float(sampling_rate)
-    if duration <= 0.2:
+    if duration <= 0.2 or not np.any(signal):
         return []
     # The feature classifier needs enough frames to estimate both classes.
     if len(signal) < int(sampling_rate * 0.5):
