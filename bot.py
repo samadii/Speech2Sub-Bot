@@ -11,12 +11,14 @@ import time
 from pathlib import Path
 
 import speech_recognition as sr
+import static_ffmpeg
+
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-
 from display_progress import progress_for_pyrogram
 from segmentAudio import silenceRemoval
 from subtitles.srt import write_cue
+
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -46,9 +48,11 @@ except ValueError as exc:
 
 Bot = Client("Bot", bot_token=BOT_TOKEN, api_id=API_ID, api_hash=API_HASH)
 
+static_ffmpeg.add_paths()
+
 START_TXT = """
 Hi {}
-I am Voice2srt Bot.
+I am speech2sub Bot.
 
 I can generate subtitles from speech in audio and video files.
 
@@ -56,7 +60,7 @@ Send a video, audio file, or voice message to get started.
 """
 
 START_BTN = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("Source Code", url="https://github.com/Soebb/Voice2srt-Bot")]]
+    [[InlineKeyboardButton("Source Code", url="https://github.com/samadii/Speech2Sub-Bot")]]
 )
 
 SEGMENT_PATTERN = re.compile(r"_(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\.wav$", re.IGNORECASE)
